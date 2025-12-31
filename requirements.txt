@@ -1,0 +1,5 @@
+streamlit>=1.28.0
+pandas>=2.0.0
+reportlab>=4.0.0
+groq>=0.4.0  # Optional: for AI-powered email generation
+python-dotenv>=1.0.0  # For loading environment variables
