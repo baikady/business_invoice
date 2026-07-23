@@ -12,7 +12,7 @@ from reportlab.lib.enums import TA_LEFT, TA_RIGHT, TA_CENTER
 from datetime import datetime, timedelta
 import os
 
-from config import COMPANY_INFO, CURRENCY_SYMBOL, PAYMENT_TERMS_DAYS, PDF_OUTPUT_DIR
+from config import COMPANY_INFO, CURRENCY_SYMBOL, PAYMENT_TERMS_DAYS, PDF_OUTPUT_DIR, INDIA_BANK_INFO, CURRENCIES
 
 
 def generate_payment_reference(invoice_number: str) -> str:
@@ -32,8 +32,9 @@ def create_invoice_pdf(
     customer_city: str,
     customer_country: str,
     customer_btw_number: str,
-    services: list,  # List of dicts: [{description, quantity, unit_price, btw_rate}]
+    services: list,  # List of dicts: [{description, quantity, unit_price, btw_rate, discount}]
     notes: str = "",
+    currency: str = "EUR",          # "EUR" or "INR"
 ) -> str:
     """
     Generate a professional PDF invoice.
@@ -99,20 +100,48 @@ def create_invoice_pdf(
     
     # Build the content
     content = []
-    
-    # Header with company info and INVOICE title
+
+    # Company name style for header
+    company_name_style = ParagraphStyle(
+        'CompanyName',
+        parent=styles['Normal'],
+        fontSize=16,
+        textColor=colors.HexColor('#2C3E50'),
+        fontName='Helvetica-Bold',
+        spaceAfter=4,
+    )
+
+    # Logo path (same directory as this script)
+    logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logo.png')
+
+    # Build left cell: logo + company name + address
+    left_cell_content = []
+    if os.path.exists(logo_path):
+        logo_img = Image(logo_path, width=2.5*cm, height=2.5*cm)
+        logo_img.hAlign = 'LEFT'
+        left_cell_content.append(logo_img)
+    left_cell_content.append(Paragraph("Streamli Studio", company_name_style))
+    left_cell_content.append(
+        Paragraph(
+            f"{COMPANY_INFO['address']}<br/>"
+            f"{COMPANY_INFO['postal_code']} {COMPANY_INFO['city']}<br/>"
+            f"{COMPANY_INFO['country']}<br/><br/>"
+            f"Tel: {COMPANY_INFO['phone']}<br/>"
+            f"Email: {COMPANY_INFO['email']}",
+            normal_style,
+        )
+    )
+
+    from reportlab.platypus import KeepInFrame
+    left_cell = KeepInFrame(10*cm, 6*cm, left_cell_content, hAlign='LEFT')
+
     header_data = [
         [
-            Paragraph(f"<b>{COMPANY_INFO['name']}</b><br/>"
-                     f"{COMPANY_INFO['address']}<br/>"
-                     f"{COMPANY_INFO['postal_code']} {COMPANY_INFO['city']}<br/>"
-                     f"{COMPANY_INFO['country']}<br/><br/>"
-                     f"Tel: {COMPANY_INFO['phone']}<br/>"
-                     f"Email: {COMPANY_INFO['email']}", normal_style),
-            Paragraph("<b>FACTUUR</b><br/><font size='10'>INVOICE</font>", title_style)
+            left_cell,
+            Paragraph("<b>FACTUUR</b><br/><font size='10'>INVOICE</font>", title_style),
         ]
     ]
-    
+
     header_table = Table(header_data, colWidths=[10*cm, 7*cm])
     header_table.setStyle(TableStyle([
         ('VALIGN', (0, 0), (-1, -1), 'TOP'),
@@ -154,32 +183,113 @@ def create_invoice_pdf(
     content.append(Spacer(1, 1*cm))
     
     # Services table
-    table_header = ['Omschrijving / Description', 'Aantal / Qty', f'Prijs / Price ({CURRENCY_SYMBOL})', 'BTW %', f'Totaal / Total ({CURRENCY_SYMBOL})']
-    
+    # Determine if any service has a discount
+    currency_sym = CURRENCIES.get(currency, CURRENCIES["EUR"])["pdf_symbol"]
+    has_discount = any(s.get('discount', 0) > 0 for s in services)
+
+    # Two-line header style: Dutch bold on line 1, English smaller on line 2
+    header_style = ParagraphStyle(
+        'TableHeader',
+        parent=styles['Normal'],
+        fontSize=9,
+        fontName='Helvetica-Bold',
+        textColor=colors.white,
+        alignment=1,  # CENTER
+        leading=13,
+    )
+
+    def hdr(dutch, english):
+        return Paragraph(f"{dutch}<br/><font size='7'>{english}</font>", header_style)
+
+    # Always 5 columns — discount is never a column, only appears in the totals summary
+    table_header = [
+        hdr('Omschrijving', 'Description'),
+        hdr('Aantal', 'Qty'),
+        hdr(f'Prijs ({currency_sym})', f'Price ({currency_sym})'),
+        hdr('BTW', 'VAT %'),
+        hdr(f'Totaal ({currency_sym})', f'Total ({currency_sym})'),
+    ]
+    col_widths = [7*cm, 2*cm, 3*cm, 2*cm, 3*cm]
+
     table_data = [table_header]
-    subtotal = 0
+    gross_subtotal = 0
     total_btw = 0
-    
+    total_discount = 0
+
     for service in services:
-        line_total = service['quantity'] * service['unit_price']
+        gross = service['quantity'] * service['unit_price']
+        discount_amt = service.get('discount', 0)
+        line_total = gross - discount_amt
         btw_amount = line_total * (service['btw_rate'] / 100)
-        subtotal += line_total
+        gross_subtotal += gross
         total_btw += btw_amount
-        
+        total_discount += discount_amt
+
+        # Append discount note to description only for this specific line
+        if discount_amt > 0:
+            desc = Paragraph(
+                f"{service['description']}<br/>"
+                f"<font size='8' color='#E74C3C'>"
+                f"Korting / Discount: - {currency_sym}{discount_amt:.2f}"
+                f"</font>",
+                normal_style,
+            )
+        else:
+            desc = Paragraph(service['description'], normal_style)
+
         table_data.append([
-            Paragraph(service['description'], normal_style),
+            desc,
             str(service['quantity']),
             f"{service['unit_price']:.2f}",
             f"{service['btw_rate']:.0f}%",
-            f"{line_total:.2f}"
+            f"{gross:.2f}",   # always show gross; discount is noted in description
         ])
-    
-    # Add totals
-    table_data.append(['', '', '', 'Subtotaal:', f"{CURRENCY_SYMBOL} {subtotal:.2f}"])
-    table_data.append(['', '', '', 'BTW/VAT:', f"{CURRENCY_SYMBOL} {total_btw:.2f}"])
-    table_data.append(['', '', '', 'Totaal/Total:', f"{CURRENCY_SYMBOL} {subtotal + total_btw:.2f}"])
-    
-    services_table = Table(table_data, colWidths=[7*cm, 2*cm, 3*cm, 2*cm, 3*cm])
+
+    net_subtotal = gross_subtotal - total_discount
+
+    # Totals rows: show Korting row only when there is a discount
+    # The last (Total) row uses a full-width blue background via SPAN across all columns.
+    # Columns 0..(label_col-1) are merged into the label cell for that row.
+    label_col = 3  # always column index 3 (5-col layout)
+
+    total_label_style = ParagraphStyle(
+        'TotalLabel',
+        parent=styles['Normal'],
+        fontSize=12,
+        fontName='Helvetica-Bold',
+        textColor=colors.white,
+        alignment=2,  # RIGHT
+    )
+    total_value_style = ParagraphStyle(
+        'TotalValue',
+        parent=styles['Normal'],
+        fontSize=12,
+        fontName='Helvetica-Bold',
+        textColor=colors.white,
+        alignment=2,  # RIGHT
+    )
+
+    if has_discount:
+        table_data.append(['', '', '', 'Subtotaal:', f"{currency_sym} {gross_subtotal:.2f}"])
+        table_data.append(['', '', '', 'Korting / Discount:', f"- {currency_sym} {total_discount:.2f}"])
+        table_data.append(['', '', '', 'BTW/VAT:', f"{currency_sym} {total_btw:.2f}"])
+        table_data.append([
+            '', '', '',
+            Paragraph('Totaal / Total:', total_label_style),
+            Paragraph(f"{currency_sym} {net_subtotal + total_btw:.2f}", total_value_style),
+        ])
+        n_totals = 4
+    else:
+        table_data.append(['', '', '', 'Subtotaal:', f"{currency_sym} {net_subtotal:.2f}"])
+        table_data.append(['', '', '', 'BTW/VAT:', f"{currency_sym} {total_btw:.2f}"])
+        table_data.append([
+            '', '', '',
+            Paragraph('Totaal / Total:', total_label_style),
+            Paragraph(f"{currency_sym} {net_subtotal + total_btw:.2f}", total_value_style),
+        ])
+        n_totals = 3
+
+    services_table = Table(table_data, colWidths=col_widths)
     services_table.setStyle(TableStyle([
         # Header styling
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#2C3E50')),
@@ -189,41 +299,58 @@ def create_invoice_pdf(
         ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('PADDING', (0, 0), (-1, -1), 8),
-        
+
         # Body styling
-        ('FONTSIZE', (0, 1), (-1, -4), 10),
+        ('FONTSIZE', (0, 1), (-1, -(n_totals + 1)), 10),
         ('ALIGN', (1, 1), (-1, -1), 'RIGHT'),
         ('ALIGN', (0, 1), (0, -1), 'LEFT'),
-        
-        # Alternating row colors
-        ('ROWBACKGROUNDS', (0, 1), (-1, -4), [colors.white, colors.HexColor('#F8F9FA')]),
-        
-        # Grid
-        ('GRID', (0, 0), (-1, -4), 0.5, colors.HexColor('#DEE2E6')),
-        
+
+        # Alternating row colors (data rows only)
+        ('ROWBACKGROUNDS', (0, 1), (-1, -(n_totals + 1)), [colors.white, colors.HexColor('#F8F9FA')]),
+
+        # Grid for data rows only
+        ('GRID', (0, 0), (-1, -(n_totals + 1)), 0.5, colors.HexColor('#DEE2E6')),
+
         # Totals styling
-        ('FONTNAME', (3, -3), (-1, -1), 'Helvetica-Bold'),
-        ('FONTSIZE', (3, -1), (-1, -1), 12),
-        ('LINEABOVE', (3, -3), (-1, -3), 1, colors.HexColor('#2C3E50')),
-        ('BACKGROUND', (3, -1), (-1, -1), colors.HexColor('#2C3E50')),
-        ('TEXTCOLOR', (3, -1), (-1, -1), colors.white),
+        ('FONTNAME', (label_col, -n_totals), (-1, -1), 'Helvetica-Bold'),
+        ('LINEABOVE', (label_col, -n_totals), (-1, -n_totals), 1, colors.HexColor('#2C3E50')),
+        # Full-width blue background + white text for the Total row
+        ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#2C3E50')),
+        ('TEXTCOLOR', (0, -1), (-1, -1), colors.white),
+        # Span the empty left cells into the label cell on the last row
+        ('SPAN', (0, -1), (label_col, -1)),
+        # Give the total row a bit more height
+        ('MINROWHEIGHT', (0, -1), (-1, -1), 28),
     ]))
     content.append(services_table)
     content.append(Spacer(1, 1*cm))
     
     # Payment information
     content.append(Paragraph("<b>Betalingsgegevens / Payment Details:</b>", heading_style))
-    
-    payment_info = Paragraph(
-        f"Bank: {COMPANY_INFO.get('bank_name', 'N26')}<br/>"
-        f"Account Name: {COMPANY_INFO.get('account_name', '')}<br/>"
-        f"IBAN: {COMPANY_INFO['iban']}<br/>"
-        f"BIC/SWIFT: {COMPANY_INFO['bic']}<br/>"
-        f"<b>Betalingsreferentie / Payment Reference: {payment_reference}</b><br/><br/>"
-        f"Gelieve het factuurnummer te vermelden bij betaling.<br/>"
-        f"<i>Please include the invoice number with your payment.</i>",
-        normal_style
-    )
+
+    if currency == "INR":
+        payment_info = Paragraph(
+            f"Bank: {INDIA_BANK_INFO.get('bank_name', '')}<br/>"
+            f"Account Name: {INDIA_BANK_INFO.get('account_name', '')}<br/>"
+            f"Account Number: {INDIA_BANK_INFO.get('account_number', '')}<br/>"
+            f"IFSC Code: {INDIA_BANK_INFO.get('ifsc_code', '')}<br/>"
+            f"Branch: {INDIA_BANK_INFO.get('branch', '')}<br/>"
+            + (f"UPI: {INDIA_BANK_INFO['upi_id']}<br/>" if INDIA_BANK_INFO.get('upi_id') else "")
+            + f"<b>Payment Reference: {payment_reference}</b><br/><br/>"
+            f"Please include the invoice number with your payment.",
+            normal_style
+        )
+    else:
+        payment_info = Paragraph(
+            f"Bank: {COMPANY_INFO.get('bank_name', 'N26')}<br/>"
+            f"Account Name: {COMPANY_INFO.get('account_name', '')}<br/>"
+            f"IBAN: {COMPANY_INFO['iban']}<br/>"
+            f"BIC/SWIFT: {COMPANY_INFO['bic']}<br/>"
+            f"<b>Betalingsreferentie / Payment Reference: {payment_reference}</b><br/><br/>"
+            f"Gelieve het factuurnummer te vermelden bij betaling.<br/>"
+            f"<i>Please include the invoice number with your payment.</i>",
+            normal_style
+        )
     content.append(payment_info)
     content.append(Spacer(1, 0.5*cm))
     
@@ -253,18 +380,24 @@ def create_invoice_pdf(
 def get_invoice_totals(services: list) -> dict:
     """
     Calculate invoice totals from services list.
+    Each service may optionally have a 'discount' key (absolute amount, default 0).
     """
     subtotal = 0
     total_btw = 0
-    
+    total_discount = 0
+
     for service in services:
-        line_total = service['quantity'] * service['unit_price']
+        gross = service['quantity'] * service['unit_price']
+        discount_amt = service.get('discount', 0)
+        line_total = gross - discount_amt
         btw_amount = line_total * (service['btw_rate'] / 100)
         subtotal += line_total
         total_btw += btw_amount
-    
+        total_discount += discount_amt
+
     return {
         'subtotal': subtotal,
         'btw': total_btw,
-        'total': subtotal + total_btw
+        'total': subtotal + total_btw,
+        'discount': total_discount,
     }

@@ -8,8 +8,10 @@ echo.
 
 cd /d "%~dp0"
 
-call .venv\Scripts\activate
+::call .venv\Scripts\activate
 
-streamlit run app.py
+::streamlit run app.py
+
+".venv\Scripts\python.exe" -m streamlit run app.py
 
 pause

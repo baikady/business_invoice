@@ -20,10 +20,32 @@ from config import (
     CSV_FILE_PATH, 
     INVOICE_PREFIX,
     CURRENCY_SYMBOL,
-    PAYMENT_TERMS_DAYS
+    PAYMENT_TERMS_DAYS,
+    CURRENCIES,
 )
 from invoice_generator import create_invoice_pdf, get_invoice_totals
 from email_generator import generate_email_template, generate_email_with_llm, save_email_to_file
+
+
+def get_currency_symbol(currency_code: str) -> str:
+    """Return the UI symbol for a currency code."""
+    return CURRENCIES.get(currency_code, CURRENCIES["EUR"])["symbol"]
+
+
+def format_amount(amount: float, currency_code: str) -> str:
+    """Format an amount with its correct currency symbol."""
+    sym = get_currency_symbol(currency_code)
+    return f"{sym} {amount:,.2f}"
+
+
+def revenue_summary(df: pd.DataFrame) -> str:
+    """Build a compact per-currency revenue string, e.g. '€ 1,200.00 | ₹ 45,000.00'"""
+    if df.empty or 'currency' not in df.columns:
+        return "—"
+    parts = []
+    for cur, group in df.groupby('currency'):
+        parts.append(format_amount(group['total_amount'].sum(), cur))
+    return "  |  ".join(parts)
 
 
 def init_csv():
@@ -187,7 +209,10 @@ def main():
                 df = pd.read_csv(CSV_FILE_PATH)
                 st.metric("Total Invoices", len(df))
                 if not df.empty:
-                    st.metric("Total Revenue", f"{CURRENCY_SYMBOL} {df['total_amount'].sum():,.2f}")
+                    # Show revenue per currency separately
+                    for cur, group in df.groupby('currency'):
+                        sym = get_currency_symbol(cur)
+                        st.metric(f"Revenue ({cur})", f"{sym} {group['total_amount'].sum():,.2f}")
             except Exception:
                 st.write("No invoices yet")
         else:
@@ -228,17 +253,26 @@ def create_invoice_tab():
             value=date.today(),
             help="Date of the invoice"
         )
+        # Currency selector
+        currency_options = list(CURRENCIES.keys())
+        selected_currency = st.selectbox(
+            "Currency",
+            options=currency_options,
+            format_func=lambda c: f"{CURRENCIES[c]['symbol']} {c} — {CURRENCIES[c]['name']}",
+            help="EUR uses your Netherlands bank details. INR uses India bank details from config.py."
+        )
+        currency_sym = CURRENCIES[selected_currency]["symbol"]
     
     with col2:
         st.subheader("👤 Customer Information")
-        customer_name = st.text_input("Customer Name *", placeholder="Company Name B.V.")
-        customer_address = st.text_input("Address *", placeholder="Street Address 123")
+        customer_name = st.text_input("Customer Name", placeholder="Company Name B.V.")
+        customer_address = st.text_input("Address", placeholder="Street Address 123")
         
         col2a, col2b = st.columns(2)
         with col2a:
-            customer_postal_code = st.text_input("Postal Code *", placeholder="1234 AB")
+            customer_postal_code = st.text_input("Postal Code", placeholder="1234 AB")
         with col2b:
-            customer_city = st.text_input("City *", placeholder="Amsterdam")
+            customer_city = st.text_input("City", placeholder="Amsterdam")
         
         customer_country = st.text_input("Country", value="Netherlands")
         customer_btw_number = st.text_input(
@@ -254,13 +288,13 @@ def create_invoice_tab():
     
     # Initialize session state for services
     if 'services' not in st.session_state:
-        st.session_state.services = [{'description': '', 'quantity': 1, 'unit_price': 0.0, 'btw_rate': BTW_PERCENTAGE}]
+        st.session_state.services = [{'description': '', 'quantity': 1, 'unit_price': 0.0, 'btw_rate': BTW_PERCENTAGE, 'discount': 0.0}]
     
     # Display existing services
     services_to_remove = []
     
     for i, service in enumerate(st.session_state.services):
-        col1, col2, col3, col4, col5 = st.columns([4, 1, 2, 1, 1])
+        col1, col2, col3, col4, col5, col6 = st.columns([4, 1, 2, 2, 1, 1])
         
         with col1:
             st.session_state.services[i]['description'] = st.text_input(
@@ -280,14 +314,24 @@ def create_invoice_tab():
         
         with col3:
             st.session_state.services[i]['unit_price'] = st.number_input(
-                f"Unit Price ({CURRENCY_SYMBOL})",
+                f"Unit Price ({currency_sym})",
                 min_value=0.0,
                 value=float(service['unit_price']),
                 step=0.01,
                 key=f"price_{i}"
             )
-        
+
         with col4:
+            st.session_state.services[i]['discount'] = st.number_input(
+                f"Discount ({currency_sym})",
+                min_value=0.0,
+                value=float(service.get('discount', 0.0)),
+                step=0.01,
+                key=f"discount_{i}",
+                help="Leave as 0 if no discount. Shown on invoice only when > 0."
+            )
+        
+        with col5:
             btw_options = list(BTW_RATES.keys())
             btw_values = list(BTW_RATES.values())
             default_idx = btw_values.index(service['btw_rate']) if service['btw_rate'] in btw_values else 0
@@ -301,7 +345,7 @@ def create_invoice_tab():
             )
             st.session_state.services[i]['btw_rate'] = BTW_RATES[selected_btw]
         
-        with col5:
+        with col6:
             st.write("")  # Spacing
             st.write("")  # Spacing
             if st.button("🗑️", key=f"remove_{i}", help="Remove this line"):
@@ -317,7 +361,8 @@ def create_invoice_tab():
             'description': '',
             'quantity': 1,
             'unit_price': 0.0,
-            'btw_rate': BTW_PERCENTAGE
+            'btw_rate': BTW_PERCENTAGE,
+            'discount': 0.0,
         })
         st.rerun()
     
@@ -329,13 +374,24 @@ def create_invoice_tab():
     if valid_services:
         totals = get_invoice_totals(valid_services)
         
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            st.metric("Subtotal", f"{CURRENCY_SYMBOL} {totals['subtotal']:,.2f}")
-        with col2:
-            st.metric("BTW/VAT", f"{CURRENCY_SYMBOL} {totals['btw']:,.2f}")
-        with col3:
-            st.metric("Total", f"{CURRENCY_SYMBOL} {totals['total']:,.2f}")
+        if totals['discount'] > 0:
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.metric("Gross Subtotal", f"{currency_sym} {sum(s['quantity']*s['unit_price'] for s in valid_services):,.2f}")
+            with col2:
+                st.metric("Discount", f"- {currency_sym} {totals['discount']:,.2f}")
+            with col3:
+                st.metric("BTW/VAT", f"{currency_sym} {totals['btw']:,.2f}")
+            with col4:
+                st.metric("Total", f"{currency_sym} {totals['total']:,.2f}")
+        else:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Subtotal", f"{currency_sym} {totals['subtotal']:,.2f}")
+            with col2:
+                st.metric("BTW/VAT", f"{currency_sym} {totals['btw']:,.2f}")
+            with col3:
+                st.metric("Total", f"{currency_sym} {totals['total']:,.2f}")
     
     st.divider()
     
@@ -359,15 +415,6 @@ def create_invoice_tab():
     
     if generate_btn:
         # Validation
-        if not customer_name:
-            st.error("❌ Please enter customer name")
-            return
-        if not customer_address:
-            st.error("❌ Please enter customer address")
-            return
-        if not customer_postal_code or not customer_city:
-            st.error("❌ Please enter customer postal code and city")
-            return
         if not valid_services:
             st.error("❌ Please add at least one service/product with description and price")
             return
@@ -386,7 +433,8 @@ def create_invoice_tab():
                 customer_country=customer_country,
                 customer_btw_number=customer_btw_number,
                 services=valid_services,
-                notes=notes
+                notes=notes,
+                currency=selected_currency,
             )
             
             # Calculate totals
@@ -394,7 +442,7 @@ def create_invoice_tab():
             
             # Create services description for CSV
             services_desc = "; ".join([
-                f"{s['description']} (x{s['quantity']} @ {CURRENCY_SYMBOL}{s['unit_price']})"
+                f"{s['description']} (x{s['quantity']} @ {get_currency_symbol(selected_currency)}{s['unit_price']})"
                 for s in valid_services
             ])
             
@@ -417,7 +465,7 @@ def create_invoice_tab():
                 'subtotal': round(totals['subtotal'], 2),
                 'btw_amount': round(totals['btw'], 2),
                 'total_amount': round(totals['total'], 2),
-                'currency': 'EUR',
+                'currency': selected_currency,
                 'status': 'created',
                 'created_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             }
@@ -440,7 +488,7 @@ def create_invoice_tab():
             )
             
             # Clear services for next invoice
-            st.session_state.services = [{'description': '', 'quantity': 1, 'unit_price': 0.0, 'btw_rate': BTW_PERCENTAGE}]
+            st.session_state.services = [{'description': '', 'quantity': 1, 'unit_price': 0.0, 'btw_rate': BTW_PERCENTAGE, 'discount': 0.0}]
             
         except Exception as e:
             st.error(f"❌ Error generating invoice: {str(e)}")
@@ -486,23 +534,36 @@ def view_invoices_tab():
         if status_filter != "All":
             filtered_df = filtered_df[filtered_df['status'] == status_filter]
         
-        # Display summary metrics
-        col1, col2, col3, col4 = st.columns(4)
+        # Display summary metrics — split by currency so EUR and INR are never mixed
+        currencies_in_view = filtered_df['currency'].unique() if 'currency' in filtered_df.columns else ['EUR']
+
+        col1, col2 = st.columns(2)
         with col1:
             st.metric("Total Invoices", len(filtered_df))
         with col2:
-            st.metric("Total Revenue", f"{CURRENCY_SYMBOL} {filtered_df['total_amount'].sum():,.2f}")
-        with col3:
-            st.metric("Total BTW", f"{CURRENCY_SYMBOL} {filtered_df['btw_amount'].sum():,.2f}")
-        with col4:
-            st.metric("Avg Invoice", f"{CURRENCY_SYMBOL} {filtered_df['total_amount'].mean():,.2f}" if len(filtered_df) > 0 else f"{CURRENCY_SYMBOL} 0.00")
+            st.metric("Currencies", ", ".join(sorted(currencies_in_view)))
+
+        # One row of metrics per currency
+        for cur in sorted(currencies_in_view):
+            cur_df = filtered_df[filtered_df['currency'] == cur]
+            sym = get_currency_symbol(cur)
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                st.metric(f"{cur} Invoices", len(cur_df))
+            with c2:
+                st.metric(f"{cur} Revenue", f"{sym} {cur_df['total_amount'].sum():,.2f}")
+            with c3:
+                st.metric(f"{cur} BTW", f"{sym} {cur_df['btw_amount'].sum():,.2f}")
+            with c4:
+                avg = cur_df['total_amount'].mean() if len(cur_df) > 0 else 0
+                st.metric(f"{cur} Avg", f"{sym} {avg:,.2f}")
         
         st.divider()
         
         # Display invoices table
         display_columns = [
-            'invoice_number', 'invoice_date', 'customer_name', 
-            'total_amount', 'status'
+            'invoice_number', 'invoice_date', 'customer_name',
+            'total_amount', 'currency', 'status'
         ]
         
         # Only show columns that exist
@@ -625,7 +686,7 @@ def email_generator_tab():
             f"**Customer:** {invoice_row['customer_name']} | "
             f"**Date:** {invoice_row['invoice_date']} | "
             f"**Due:** {invoice_row['due_date']} | "
-            f"**Amount:** {CURRENCY_SYMBOL} {invoice_row['total_amount']:,.2f}"
+            f"**Amount:** {format_amount(invoice_row['total_amount'], invoice_row.get('currency', 'EUR'))}"
         )
     
     st.divider()
@@ -707,7 +768,8 @@ def email_generator_tab():
                     due_date=invoice_row['due_date'],
                     total_amount=invoice_row['total_amount'],
                     services_description=invoice_row.get('services_description', ''),
-                    language=language
+                    language=language,
+                    currency=invoice_row.get('currency', 'EUR'),
                 )
             else:
                 if not groq_api_key:
@@ -723,7 +785,8 @@ def email_generator_tab():
                         services_description=invoice_row.get('services_description', ''),
                         tone=tone,
                         additional_context=additional_context,
-                        api_key=groq_api_key
+                        api_key=groq_api_key,
+                        currency=invoice_row.get('currency', 'EUR'),
                     )
             
             if email_content:
